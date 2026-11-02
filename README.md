@@ -1,6 +1,6 @@
 # pi-background-terminals
 
-Session-scoped background terminals for [Pi](https://github.com/earendil-works/pi). Requires Pi 0.87.1 or newer; development dependencies pin that tested floor.
+Session-scoped background terminals for [Pi](https://github.com/earendil-works/pi). Requires Pi 1.4.0 or newer; development dependencies and the lockfile pin that tested floor. This includes the corrected startup and system-prompt behavior for extension-triggered background completion runs.
 
 ## Features
 
@@ -46,7 +46,7 @@ During an active run, completed output is proposed as a hidden structural messag
 
 An aborted/error boundary never forces another response; undelivered results remain pending until the next user-initiated run or an explicit status/kill observation. Session shutdown still discards pending results and stops all terminals.
 
-For long idle waits, you can optionally set global `cacheWarming: "idle"` in Pi settings. Default `"streaming"` warming stops after Pi settles, even when a background command continues. Idle warming makes additional paid model requests only for eligible caches, follows Pi's cost checks, and has a bounded safety horizon (30 minutes in Pi 0.87.1). This extension never enables or forces it.
+For long idle waits, you can optionally set global `cacheWarming: "idle"` in Pi settings. Default `"streaming"` warming stops after Pi settles, even when a background command continues. Idle warming makes additional paid model requests only for eligible caches, follows Pi's cost checks, and has a bounded safety horizon (30 minutes in Pi 1.4.0). This extension never enables or forces it.
 
 ## Safety and limits
 

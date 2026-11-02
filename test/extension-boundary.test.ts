@@ -3,6 +3,7 @@ import test from "node:test";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
+	ExtensionToolContext,
 	Theme,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -109,12 +110,16 @@ function createBoundaryHarness() {
 		hasUI: false,
 		isIdle: () => idle,
 		sessionManager: manager,
+		tools: [],
+		executeTool: async () => {
+			throw new Error("Nested tool calls are not expected in this harness");
+		},
 		ui: {
 			theme: { fg: (_color: string, text: string) => text },
 			setStatus: () => {},
 			notify: () => {},
 		},
-	} as unknown as ExtensionContext;
+	} as unknown as ExtensionToolContext;
 
 	backgroundTerminals(api);
 	const emit = async (name: string, commit = true, outcome = "completed") => {

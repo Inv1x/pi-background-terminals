@@ -84,7 +84,7 @@ test("real ExtensionRunner retains rejected proposals, commits once, and respect
 			},
 			undefined,
 			undefined,
-			runner.createContext(),
+			runner.createToolContext("start", undefined),
 		);
 		const id = (result.details as { id: string }).id;
 		await eventually(async () => {
@@ -93,7 +93,7 @@ test("real ExtensionRunner retains rejected proposals, commits once, and respect
 				{},
 				undefined,
 				undefined,
-				runner.createContext(),
+				runner.createToolContext("list", undefined),
 			);
 			return (
 				result.details as { terminals: Array<{ id: string; status: string }> }
@@ -157,7 +157,7 @@ test("real ExtensionRunner retains rejected proposals, commits once, and respect
 		assert.deepEqual(repeated.entries, []);
 		assert.equal(repeated.continue, false);
 		idle = true;
-		await runner.emit({ type: "agent_settled" });
+		await runner.emit({ type: "agent_settled", aborted: false });
 		assert.equal(wakeups.length, 0);
 
 		idle = false;
@@ -170,7 +170,7 @@ test("real ExtensionRunner retains rejected proposals, commits once, and respect
 		assert.deepEqual(aborted.entries, []);
 		assert.equal(aborted.continue, false);
 		idle = true;
-		await runner.emit({ type: "agent_settled" });
+		await runner.emit({ type: "agent_settled", aborted: true });
 		assert.equal(wakeups.length, 0, "abort must not wake the model back up");
 		idle = false;
 		await runner.emit({ type: "agent_start" });
