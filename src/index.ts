@@ -47,7 +47,10 @@ import {
 	buildTerminalResultMessage,
 	describeTerminal,
 } from "./prompt.ts";
-import { createDeferredResultDelivery } from "./result-delivery.ts";
+import {
+	type CompletionResult,
+	createCompletionDelivery,
+} from "./result-delivery.ts";
 import { renderTerminalResultMessage } from "./result-renderer.ts";
 import {
 	createTerminalRuntime,
@@ -75,20 +78,6 @@ export {
 } from "./ui-customization.ts";
 
 const STATUS_KEY = "background-terminals";
-
-interface DeferredTerminalResult {
-	readonly id: string;
-	readonly content: string;
-	readonly details: {
-		/** Terminal ids restart on reload; delivery ids never do. */
-		readonly deliveryId: string;
-		readonly id: string;
-		readonly title: string;
-		readonly status: TerminalSnapshot["status"];
-		readonly exitCode?: number;
-		readonly signal?: string;
-	};
-}
 
 function stringValue(value: unknown): string {
 	return typeof value === "string" ? value : "";
@@ -200,12 +189,11 @@ export default function (pi: ExtensionAPI) {
 	let managerGeneration = -1;
 	let shuttingDown = false;
 	let currentContext: ExtensionContext | undefined;
-	let allowIdleWakeup = true;
 	let sessionAbort: AbortController | undefined;
 	let ui: ExtensionUIContext | undefined;
 	let unsubStatus: (() => void) | undefined;
 	let unsubActivation: (() => void) | undefined;
-	const resultDelivery = createDeferredResultDelivery<DeferredTerminalResult>();
+	const resultDelivery = createCompletionDelivery();
 
 	const getRuntime = () => (runtime ??= createTerminalRuntime());
 
@@ -251,7 +239,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const deliverResult = (result: DeferredTerminalResult) => {
+	const deliverResult = (result: CompletionResult) => {
 		try {
 			pi.sendMessage(
 				{
@@ -263,7 +251,8 @@ export default function (pi: ExtensionAPI) {
 				// followUp: queued until the agent has no more tool calls — never
 				// interrupts a mid-turn stream. triggerTurn: wakes the model
 				// immediately iff idle; if busy, the queued follow-up is delivered
-				// when the current run settles. Either way exactly one delivery.
+				// when the current run settles. Acceptance here is synchronous;
+				// the host does not report later asynchronous failures to this caller.
 				{ deliverAs: "followUp", triggerTurn: true },
 			);
 			return true;
@@ -275,37 +264,31 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const acknowledgePersisted = (ctx = currentContext) => {
-		if (!ctx) return;
-		const delivered = ctx.sessionManager.getBranch().flatMap((entry) => {
+	// Decode host entries here; delivery policy only sees observed delivery ids.
+	const deliveryIds = (
+		entries: Iterable<{ type: string; customType?: string; details?: unknown }>,
+	) => {
+		const ids: string[] = [];
+		for (const entry of entries) {
 			if (
 				entry.type !== "custom_message" ||
 				entry.customType !== "background-terminal-result"
 			)
-				return [];
-			const id = (entry.details as { deliveryId?: unknown } | undefined)
-				?.deliveryId;
-			return typeof id === "string" ? [id] : [];
-		});
-		const committed = new Set(delivered);
-		resultDelivery.consume(
-			resultDelivery
-				.peek()
-				.filter((result) => committed.has(result.details.deliveryId))
-				.map((result) => result.id),
-		);
+				continue;
+			const id = record(entry.details).deliveryId;
+			if (typeof id === "string") ids.push(id);
+		}
+		return ids;
 	};
+	const persistedDeliveryIds = (ctx = currentContext) =>
+		ctx ? deliveryIds(ctx.sessionManager.getBranch()) : [];
 
 	const flushResults = () => {
-		if (
-			shuttingDown ||
-			!allowIdleWakeup ||
-			(currentContext && !currentContext.isIdle())
-		)
-			return;
-		acknowledgePersisted();
-		for (const result of resultDelivery.drain()) {
-			if (!deliverResult(result)) resultDelivery.defer(result);
+		for (const result of resultDelivery.idle({
+			isIdle: currentContext?.isIdle() ?? true,
+			persisted: persistedDeliveryIds(),
+		})) {
+			resultDelivery.sent(result, deliverResult(result));
 		}
 	};
 
@@ -357,7 +340,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		shuttingDown = false;
 		currentContext = ctx;
-		allowIdleWakeup = true;
+		resultDelivery.startSession();
 		sessionGeneration++;
 		const statusOptions: UIStatusOptionsEvent = {
 			key: STATUS_KEY,
@@ -391,31 +374,14 @@ export default function (pi: ExtensionAPI) {
 		event: TurnEndEvent | AgentBeforeSettleEvent,
 		ctx: ExtensionContext,
 	) => {
-		if (shuttingDown) return;
 		currentContext = ctx;
-		acknowledgePersisted(ctx);
-		// canContinue describes the pre-draft projection. A normal final answer
-		// cannot continue until our custom message is appended; Pi validates the
+		// canContinue describes the pre-draft projection. Pi validates the
 		// resulting projection after all handlers have proposed their entries.
-		if (event.outcome !== "completed") {
-			allowIdleWakeup = false;
-			return;
-		}
-		const proposed = new Set(
-			event.entries.flatMap((entry) => {
-				if (
-					entry.type !== "custom_message" ||
-					entry.customType !== "background-terminal-result"
-				)
-					return [];
-				const id = (entry.details as { deliveryId?: unknown } | undefined)
-					?.deliveryId;
-				return typeof id === "string" ? [id] : [];
-			}),
-		);
-		const results = resultDelivery
-			.peek()
-			.filter((result) => !proposed.has(result.details.deliveryId));
+		const results = resultDelivery.propose({
+			outcome: event.outcome,
+			persisted: persistedDeliveryIds(ctx),
+			proposed: deliveryIds(event.entries),
+		});
 		if (!results.length) return;
 		return {
 			entries: [
@@ -435,9 +401,11 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_before_settle", proposeResults);
 	pi.on("agent_start", (_event, ctx) => {
 		currentContext = ctx;
-		allowIdleWakeup = true;
+		resultDelivery.startRun();
 	});
-	pi.on("turn_start", (_event, ctx) => acknowledgePersisted(ctx));
+	pi.on("turn_start", (_event, ctx) =>
+		resultDelivery.acknowledge(persistedDeliveryIds(ctx)),
+	);
 	pi.on("agent_settled", (_event, ctx) => {
 		currentContext = ctx;
 		flushResults();
@@ -454,7 +422,7 @@ export default function (pi: ExtensionAPI) {
 		sessionGeneration++;
 		sessionAbort?.abort();
 		sessionAbort = undefined;
-		resultDelivery.clear();
+		resultDelivery.shutdown();
 		unsubStatus?.();
 		unsubStatus = undefined;
 		unsubActivation?.();
@@ -549,7 +517,7 @@ export default function (pi: ExtensionAPI) {
 
 			// This status is returning the settlement itself; a pending automatic
 			// follow-up for the same settle would be a duplicate.
-			if (snap.status !== "running") resultDelivery.consume([snap.id]);
+			resultDelivery.observe(snap);
 
 			return {
 				content: [{ type: "text", text: buildStatusResult(snap) }],
@@ -618,7 +586,7 @@ export default function (pi: ExtensionAPI) {
 			const manager = getManager();
 			const ids = [...new Set(params.ids)];
 
-			const releaseDelivery = resultDelivery.hold(ids);
+			const releaseDelivery = resultDelivery.reserve(ids);
 			const operation = manager.kill(ids);
 			let report: Awaited<typeof operation>;
 			try {

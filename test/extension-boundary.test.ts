@@ -78,6 +78,7 @@ function createBoundaryHarness() {
 	const messages: Array<{ message: unknown; options: unknown }> = [];
 	const bus = new Map<string, Set<(data: unknown) => void>>();
 	let idle = false;
+	let failNextSend = false;
 	const manager = SessionManager.inMemory();
 
 	const api = {
@@ -89,8 +90,13 @@ function createBoundaryHarness() {
 		registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
 		registerCommand: () => {},
 		registerMessageRenderer: () => {},
-		sendMessage: (message: unknown, options: unknown) =>
-			messages.push({ message, options }),
+		sendMessage: (message: unknown, options: unknown) => {
+			if (failNextSend) {
+				failNextSend = false;
+				throw new Error("test send failure");
+			}
+			messages.push({ message, options });
+		},
 		events: {
 			on: (name: string, listener: (data: unknown) => void) => {
 				const listeners = bus.get(name) ?? new Set();
@@ -155,6 +161,9 @@ function createBoundaryHarness() {
 		tools,
 		messages,
 		emit,
+		failNextSend() {
+			failNextSend = true;
+		},
 		setIdle(value: boolean) {
 			idle = value;
 		},
@@ -446,5 +455,41 @@ test("session shutdown through the extension boundary reaps a running child", as
 		);
 	} finally {
 		if (!shutdown) await harness.emit("session_shutdown");
+	}
+});
+
+test("extension retries a failed idle send on the next settled flush", async (t) => {
+	const harness = createBoundaryHarness();
+	await harness.emit("session_start");
+	harness.setIdle(true);
+	const errors: unknown[][] = [];
+	t.mock.method(console, "error", (...args: unknown[]) => errors.push(args));
+	const start = harness.tools.get("bg_start");
+	assert.ok(start);
+	try {
+		harness.failNextSend();
+		await start.execute(
+			"failed-send",
+			{
+				command: nodeCommand("process.stdout.write('retry-output')"),
+				title: "retry completion",
+			},
+			undefined,
+			undefined,
+			harness.ctx,
+		);
+		assert.ok(await poll(() => errors.length === 1));
+		assert.equal(harness.messages.length, 0);
+		await harness.emit("agent_settled");
+		assert.equal(harness.messages.length, 1);
+		assert.match(
+			(harness.messages[0].message as { content: string }).content,
+			/retry-output/,
+		);
+		await harness.emit("agent_settled");
+		await harness.emit("agent_before_settle");
+		assert.equal(harness.messages.length, 1);
+	} finally {
+		await harness.emit("session_shutdown");
 	}
 });

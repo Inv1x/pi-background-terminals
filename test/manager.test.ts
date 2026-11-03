@@ -18,7 +18,7 @@ import {
 	buildStatusResult,
 	buildTerminalResultMessage,
 } from "../src/prompt.ts";
-import { createDeferredResultDelivery } from "../src/result-delivery.ts";
+import { createCompletionDelivery } from "../src/result-delivery.ts";
 import { createTerminalRuntime, runTool } from "../src/runtime.ts";
 
 function nodeCommand(script: string) {
@@ -266,9 +266,18 @@ test("aborted kill wait continues termination and retains automatic delivery", {
 	skip: process.platform === "win32",
 }, async () => {
 	const runtime = createTerminalRuntime();
-	const delivery = createDeferredResultDelivery<TerminalSnapshot>();
+	const delivery = createCompletionDelivery();
 	runtime.manager.view.setOnSettled((snapshot) => {
-		delivery.defer(snapshot);
+		delivery.defer({
+			id: snapshot.id,
+			content: buildTerminalResultMessage(snapshot),
+			details: {
+				deliveryId: `delivery-${snapshot.id}`,
+				id: snapshot.id,
+				title: snapshot.title,
+				status: snapshot.status,
+			},
+		});
 	});
 	try {
 		const started = await runtime.manager.start({
@@ -278,7 +287,7 @@ test("aborted kill wait continues termination and retains automatic delivery", {
 			title: "abort kill",
 			cwd: process.cwd(),
 		});
-		const releaseDelivery = delivery.hold([started.id]);
+		const releaseDelivery = delivery.reserve([started.id]);
 		const operation = runtime.manager.kill([started.id]);
 		const controller = new AbortController();
 		controller.abort();
@@ -290,7 +299,7 @@ test("aborted kill wait continues termination and retains automatic delivery", {
 		await operation;
 		assert.equal(runtime.manager.view.get(started.id)?.status, "killed");
 		assert.deepEqual(
-			delivery.drain().map((snapshot) => snapshot.id),
+			delivery.idle({ isIdle: true, persisted: [] }).map((result) => result.id),
 			[started.id],
 		);
 	} finally {
@@ -338,10 +347,7 @@ test("prebuilt completion stays bounded and path-free past retention expiry", as
 		settledRetentionMs: 80,
 		retainedPerStream: 4,
 	});
-	const delivery = createDeferredResultDelivery<{
-		id: string;
-		content: string;
-	}>();
+	const delivery = createCompletionDelivery();
 	manager.view.setOnSettled((snapshot) => {
 		assert.ok(
 			Buffer.byteLength(snapshot.stdout.text) <= COMPLETION_RETAINED_PER_STREAM,
@@ -350,6 +356,12 @@ test("prebuilt completion stays bounded and path-free past retention expiry", as
 		delivery.defer({
 			id: snapshot.id,
 			content: buildTerminalResultMessage(snapshot),
+			details: {
+				deliveryId: `delivery-${snapshot.id}`,
+				id: snapshot.id,
+				title: snapshot.title,
+				status: snapshot.status,
+			},
 		});
 	});
 	try {
@@ -366,7 +378,11 @@ test("prebuilt completion stays bounded and path-free past retention expiry", as
 
 		// The short TTL override represents production's exact five-minute expiry
 		// while a busy turn (or retry) delays consumption of the prebuilt payload.
-		const [completion] = delivery.drain();
+		const [completion] = delivery.propose({
+			outcome: "completed",
+			persisted: [],
+			proposed: [],
+		});
 		assert.ok(completion);
 		assert.ok(completion.content.length < COMPLETION_RETAINED_PER_STREAM);
 		assert.doesNotMatch(

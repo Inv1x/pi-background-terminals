@@ -8,7 +8,7 @@ Session-scoped background terminals for [Pi](https://github.com/earendil-works/p
 - No stdin surface: background commands receive EOF and cannot prompt interactively.
 - Separate bounded stdout and stderr tails, plus best-effort private session-lifetime spill logs.
 - Whole-tree termination: POSIX process groups or Windows `taskkill /T`, escalating to force termination.
-- Exactly-once, model-visible completions at Pi's actionable turn/settlement boundaries (or an idle follow-up), hidden from the transcript, plus a selectable running-count footer status.
+- Model-visible completions at Pi's actionable turn/settlement boundaries, acknowledged after persistence to prevent duplicates, or submitted as an idle follow-up; hidden from the transcript, plus a selectable running-count footer status.
 - A read-only two-pane `/ps` inspector—the sole detailed user-facing output surface—compatible with regular and fullscreen TUI modes.
 - Strict-preferred JSON Schema tool sampling where the active provider supports it.
 - Cleanup of all processes and temporary logs on session shutdown or reload.
@@ -42,7 +42,7 @@ Use `/ps` to inspect live stdout/stderr or kill a terminal interactively. Comple
 
 ## Completion delivery and caching
 
-During an active run, completed output is proposed as a hidden structural message at `turn_end` or `agent_before_settle`, requesting one next model response without changing steering/follow-up queues. A proposal is acknowledged only after it appears in the session branch, so validation failures or another extension replacing the proposal cannot silently lose output. Idle exits still wake Pi through a follow-up. Tool calls that return a terminal's final state consume that result instead of duplicating the notification.
+During an active run, completed output is proposed as a hidden structural message at `turn_end` or `agent_before_settle`, requesting one next model response without changing steering/follow-up queues. A proposal is acknowledged only after it appears in the session branch, so validation failures or another extension replacing the proposal cannot silently lose output. Idle exits submit a follow-up to wake Pi. Synchronous submission failures remain eligible for retry, but Pi's send interface does not report later asynchronous failures back to this extension, so eventual persistence of an idle follow-up is not guaranteed. Tool calls that return a terminal's final state consume that result instead of duplicating the notification.
 
 An aborted/error boundary never forces another response; undelivered results remain pending until the next user-initiated run or an explicit status/kill observation. Session shutdown still discards pending results and stops all terminals.
 
