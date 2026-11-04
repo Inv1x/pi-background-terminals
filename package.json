@@ -25,6 +25,7 @@
 	"files": [
 		"src",
 		"skills",
+		"examples",
 		"README.md",
 		"CHANGELOG.md",
 		"LICENSE",

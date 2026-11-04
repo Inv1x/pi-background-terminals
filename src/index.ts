@@ -32,6 +32,17 @@ import { type Static, Type } from "typebox";
 import type { TerminalSnapshot } from "./domain.ts";
 import type { TerminalManager } from "./manager.ts";
 import {
+	buildMonitorReport,
+	buildMonitorStartResult,
+	formatMonitorSummary,
+	MONITOR_PROMPT_GUIDELINES,
+	MONITOR_PROMPT_SNIPPET,
+	MONITOR_TOOL_DESCRIPTION,
+} from "./monitor-prompt.ts";
+import { renderMonitorReportMessage } from "./monitor-renderer.ts";
+import { validateMonitorConfig } from "./monitor-state.ts";
+import type { MonitorConfig } from "./monitor-types.ts";
+import {
 	BG_KILL_PARAMETER_DESCRIPTIONS,
 	BG_KILL_TOOL_DESCRIPTION,
 	BG_LIST_TOOL_DESCRIPTION,
@@ -182,6 +193,83 @@ function prepareBgStartArguments(args: unknown): Static<typeof BgStartParams> {
 	return { working_dir: null, ...args } as Static<typeof BgStartParams>;
 }
 
+const MonitorParams = Type.Object(
+	{
+		...BgStartParams.properties,
+		interval_seconds: Type.Optional(
+			Type.Number({
+				minimum: 1,
+				description: "Report interval in seconds; default 30",
+			}),
+		),
+		timeout_seconds: Type.Optional(
+			Type.Number({
+				minimum: 1,
+				description:
+					"Extension-enforced whole command timeout; default 1800 seconds",
+			}),
+		),
+		error_policy: Type.Optional(
+			Type.Union(
+				[Type.Literal("fail-fast"), Type.Literal("continue-on-error")],
+				{
+					description:
+						"Default fail-fast; continue-on-error retains failures and finishes unsuccessfully",
+				},
+			),
+		),
+		item_timeout_enabled: Type.Optional(
+			Type.Boolean({
+				description: "Enable cooperative per-item deadlines; default false",
+			}),
+		),
+		item_timeout_seconds: Type.Optional(
+			Type.Number({
+				minimum: 1,
+				description:
+					"Cooperative item deadline in seconds; default 120. Does not enable it.",
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
+function prepareMonitorArguments(args: unknown): Static<typeof MonitorParams> {
+	if (!args || typeof args !== "object" || Array.isArray(args))
+		return args as Static<typeof MonitorParams>;
+	return {
+		working_dir: null,
+		interval_seconds: 30,
+		timeout_seconds: 1800,
+		error_policy: "fail-fast",
+		item_timeout_enabled: false,
+		item_timeout_seconds: 120,
+		...args,
+	} as Static<typeof MonitorParams>;
+}
+async function prepareStart(
+	params: Static<typeof BgStartParams>,
+	ctx: Pick<ExtensionContext, "cwd">,
+) {
+	const command = params.command.trim();
+	if (!command) throw new Error("command must not be empty.");
+	const cwd = path.normalize(path.resolve(ctx.cwd, params.working_dir ?? "."));
+	let isDirectory = false;
+	try {
+		isDirectory = (await fs.promises.stat(cwd)).isDirectory();
+	} catch {
+		/* Report sanitized literal below. */
+	}
+	if (!isDirectory)
+		throw new Error(
+			`working_dir is not a directory: ${sanitizeTerminalLine(cwd)}`,
+		);
+	return {
+		command,
+		cwd,
+		title: sanitizeTerminalLine(params.title).slice(0, 80) || "terminal",
+	};
+}
+
 export default function (pi: ExtensionAPI) {
 	let runtime: TerminalRuntime | undefined;
 	let wiredManager: TerminalManager | undefined;
@@ -194,6 +282,19 @@ export default function (pi: ExtensionAPI) {
 	let unsubStatus: (() => void) | undefined;
 	let unsubActivation: (() => void) | undefined;
 	const resultDelivery = createCompletionDelivery();
+	const monitorRows = new Map<string, string>();
+	const updateMonitorWidget = () => {
+		if (currentContext?.mode !== "tui" || !ui) return;
+		try {
+			const rows = [...monitorRows.values()];
+			ui.setWidget(
+				"background-monitors",
+				rows.length ? () => new Text(rows.join("\n"), 0, 0) : undefined,
+			);
+		} catch {
+			/* UI may be unavailable during teardown. */
+		}
+	};
 
 	const getRuntime = () => (runtime ??= createTerminalRuntime());
 
@@ -205,9 +306,26 @@ export default function (pi: ExtensionAPI) {
 		if (wiredManager !== manager || managerGeneration !== sessionGeneration) {
 			unsubStatus?.();
 			wiredManager?.view.setOnSettled(undefined);
+			wiredManager?.view.setOnMonitorReport(undefined);
+			wiredManager?.view.setOnMonitorExpired(undefined);
 			wiredManager = manager;
 			managerGeneration = sessionGeneration;
 			manager.view.setOnSettled(onSettled);
+			manager.view.setOnMonitorReport(onMonitorReport);
+			manager.view.setOnMonitorExpired((id) => {
+				resultDelivery.acknowledge(persistedDeliveryIds());
+				if (resultDelivery.expireMonitor(id)) {
+					try {
+						ui?.notify(
+							`Monitor ${sanitizeTerminalLine(id)} report expired; its expiry is included in the pending monitor summary.`,
+							"info",
+						);
+					} catch {
+						/* No UI during teardown. */
+					}
+					flushResults();
+				}
+			});
 			unsubStatus = manager.view.subscribeLifecycle(() =>
 				updateStatus(manager),
 			);
@@ -243,9 +361,11 @@ export default function (pi: ExtensionAPI) {
 		try {
 			pi.sendMessage(
 				{
-					customType: "background-terminal-result",
+					customType: result.details.kind
+						? "background-monitor-report"
+						: "background-terminal-result",
 					content: result.content,
-					display: false,
+					display: !!result.details.kind,
 					details: result.details,
 				},
 				// followUp: queued until the agent has no more tool calls — never
@@ -272,7 +392,8 @@ export default function (pi: ExtensionAPI) {
 		for (const entry of entries) {
 			if (
 				entry.type !== "custom_message" ||
-				entry.customType !== "background-terminal-result"
+				(entry.customType !== "background-terminal-result" &&
+					entry.customType !== "background-monitor-report")
 			)
 				continue;
 			const id = record(entry.details).deliveryId;
@@ -292,7 +413,27 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	const onMonitorReport = (snap: TerminalSnapshot) => {
+		monitorRows.set(
+			snap.id,
+			`${sanitizeTerminalLine(snap.id)} · ${sanitizeTerminalLine(snap.title)} · ${formatMonitorSummary(snap.monitor!)}`,
+		);
+		updateMonitorWidget();
+		resultDelivery.defer(
+			buildMonitorReport(snap, "monitor-progress", randomUUID()),
+		);
+		flushResults();
+	};
 	const onSettled = (snap: TerminalSnapshot, killPending: boolean) => {
+		if (snap.monitor) {
+			monitorRows.delete(snap.id);
+			updateMonitorWidget();
+			resultDelivery.defer(
+				buildMonitorReport(snap, "monitor-final", randomUUID()),
+			);
+			if (!killPending) flushResults();
+			return;
+		}
 		// Prebuild and retain only the bounded model payload. The manager supplies
 		// bounded, spill-free output tails here rather than its multi-megabyte UI
 		// snapshot, so a kill reservation or failed send cannot pin full output.
@@ -388,9 +529,11 @@ export default function (pi: ExtensionAPI) {
 				...event.entries,
 				...results.map((result) => ({
 					type: "custom_message" as const,
-					customType: "background-terminal-result",
+					customType: result.details.kind
+						? "background-monitor-report"
+						: "background-terminal-result",
 					content: result.content,
-					display: false,
+					display: !!result.details.kind,
 					details: result.details,
 				})),
 			],
@@ -417,6 +560,8 @@ export default function (pi: ExtensionAPI) {
 	// disposeAll → every entry scope → SIGTERM→SIGKILL tree kill, each close
 	// bounded so a wedged process cannot hang shutdown.
 	pi.on("session_shutdown", async () => {
+		monitorRows.clear();
+		updateMonitorWidget();
 		shuttingDown = true;
 		currentContext = undefined;
 		sessionGeneration++;
@@ -437,6 +582,8 @@ export default function (pi: ExtensionAPI) {
 		const closing = runtime;
 		runtime = undefined;
 		wiredManager?.view.setOnSettled(undefined);
+		wiredManager?.view.setOnMonitorReport(undefined);
+		wiredManager?.view.setOnMonitorExpired(undefined);
 		wiredManager = undefined;
 		managerGeneration = -1;
 		await closing?.dispose();
@@ -461,25 +608,7 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const manager = getManager();
 
-			const command = params.command.trim();
-			if (!command) throw new Error("command must not be empty.");
-
-			const requestedDirectory = params.working_dir ?? ".";
-			const cwd = path.normalize(path.resolve(ctx.cwd, requestedDirectory));
-			let isDirectory = false;
-			try {
-				isDirectory = (await fs.promises.stat(cwd)).isDirectory();
-			} catch {
-				// Report only the literal path below; native fs errors may echo it raw.
-			}
-			if (!isDirectory) {
-				throw new Error(
-					`working_dir is not a directory: ${sanitizeTerminalLine(cwd)}`,
-				);
-			}
-
-			const title =
-				sanitizeTerminalLine(params.title).slice(0, 80) || "terminal";
+			const { command, cwd, title } = await prepareStart(params, ctx);
 			const snap = await runTool(manager.start({ command, title, cwd }));
 
 			return {
@@ -489,6 +618,44 @@ export default function (pi: ExtensionAPI) {
 					title: sanitizeTerminalLine(snap.title),
 					cwd: sanitizeTerminalLine(cwd),
 					pid: snap.pid,
+				},
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "monitor",
+		label: "Start Background Monitor",
+		description: MONITOR_TOOL_DESCRIPTION,
+		promptSnippet: MONITOR_PROMPT_SNIPPET,
+		promptGuidelines: MONITOR_PROMPT_GUIDELINES,
+		parameters: MonitorParams,
+		prepareArguments: prepareMonitorArguments,
+		constrainedSampling: { type: "json_schema", strict: "prefer" },
+		renderCall: (args, theme) =>
+			renderCompactMetadata(theme, "monitor", stringValue(args.title)),
+		renderResult: renderStartResult,
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			const config: MonitorConfig = {
+				intervalSeconds: params.interval_seconds ?? 30,
+				timeoutSeconds: params.timeout_seconds ?? 1800,
+				errorPolicy: params.error_policy ?? "fail-fast",
+				itemTimeoutEnabled: params.item_timeout_enabled ?? false,
+				itemTimeoutSeconds: params.item_timeout_seconds ?? 120,
+			};
+			validateMonitorConfig(config);
+			const options = await prepareStart(params, ctx);
+			const snap = await runTool(
+				getManager().start({ ...options, monitor: config }),
+			);
+			return {
+				content: [{ type: "text", text: buildMonitorStartResult(snap) }],
+				details: {
+					id: snap.id,
+					title: snap.title,
+					cwd: sanitizeTerminalLine(snap.cwd),
+					pid: snap.pid,
+					monitor: snap.monitor,
 				},
 			};
 		},
@@ -527,6 +694,7 @@ export default function (pi: ExtensionAPI) {
 					pid: snap.pid,
 					exitCode: snap.exitCode,
 					signal: snap.signal ? sanitizeTerminalLine(snap.signal) : undefined,
+					...(snap.monitor ? { monitor: snap.monitor } : {}),
 				},
 			};
 		},
@@ -555,6 +723,7 @@ export default function (pi: ExtensionAPI) {
 						title: sanitizeTerminalLine(snap.title),
 						status: snap.status,
 						pid: snap.pid,
+						...(snap.monitor ? { monitor: snap.monitor } : {}),
 					})),
 				},
 			};
@@ -605,7 +774,12 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			// Only a successfully returning tool consumes automatic delivery.
-			releaseDelivery(true);
+			releaseDelivery(
+				report.map((entry) => ({
+					id: entry.id,
+					revision: entry.monitor?.revision,
+				})),
+			);
 
 			return {
 				content: [{ type: "text", text: buildKillReport(report) }],
@@ -615,6 +789,7 @@ export default function (pi: ExtensionAPI) {
 						title: sanitizeTerminalLine(entry.title),
 						status: entry.status,
 						killed: entry.killed,
+						...(entry.monitor ? { monitor: entry.monitor } : {}),
 					})),
 				},
 			};
@@ -623,6 +798,10 @@ export default function (pi: ExtensionAPI) {
 
 	// --- Result message rendering ------------------------------------------
 
+	pi.registerMessageRenderer(
+		"background-monitor-report",
+		renderMonitorReportMessage,
+	);
 	pi.registerMessageRenderer(
 		"background-terminal-result",
 		renderTerminalResultMessage,

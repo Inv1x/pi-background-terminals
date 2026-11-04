@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { formatElapsed, formatExit, type TerminalSnapshot } from "../domain.ts";
 import type { TerminalReadModel } from "../manager.ts";
+import { formatMonitorSummary } from "../monitor-prompt.ts";
 import { createOutputLineCache, sanitizeText } from "./output-view.ts";
 
 /** Keep model/process-provided text inside one fixed-height UI row. */
@@ -515,10 +516,39 @@ class TerminalInspector implements Component {
 				"State",
 				`${statusGlyph(snap, this.theme)} ${this.theme.fg(statusColor(snap.status), snap.status)}`,
 			),
+			...(snap.monitor
+				? [detail("Progress", oneLine(formatMonitorSummary(snap.monitor)))]
+				: []),
 			detail("Runtime", `pid ${snap.pid ?? "-"} · ${formatElapsed(snap)}`),
 			`${streamLabel("stdout", snap.stdout.totalBytes)}${this.theme.fg("dim", " · ")}${streamLabel("stderr", snap.stderr.totalBytes)}`,
 		];
 		const optional = [
+			...(snap.monitor
+				? [
+						detail("Policy", snap.monitor.config.errorPolicy),
+						detail(
+							"Reports",
+							`${snap.monitor.config.intervalSeconds}s · overall timeout ${snap.monitor.config.timeoutSeconds}s`,
+						),
+						detail(
+							"Item",
+							snap.monitor.config.itemTimeoutEnabled
+								? `timeout ${snap.monitor.config.itemTimeoutSeconds}s`
+								: `timeout disabled (${snap.monitor.config.itemTimeoutSeconds}s when enabled)`,
+						),
+						...snap.monitor.failures.preview.map((failure) =>
+							detail(
+								"Failed",
+								oneLine(
+									`${failure.item}${failure.reason ? ` (${failure.reason})` : ""}${failure.message ? `: ${failure.message}` : ""}`,
+								),
+							),
+						),
+						...(snap.monitor.failures.logPath
+							? [detail("Failures", oneLine(snap.monitor.failures.logPath))]
+							: []),
+					]
+				: []),
 			...(snap.status === "running" ? [] : [detail("Exit", formatExit(snap))]),
 			detail("Cwd", oneLine(snap.cwd)),
 			detail("Command", oneLine(snap.command)),

@@ -4,7 +4,8 @@ Session-scoped background terminals for [Pi](https://github.com/earendil-works/p
 
 ## Features
 
-- `bg_start`, `bg_status`, `bg_list`, and `bg_kill` tools, with at most eight running processes.
+- `bg_start`, `monitor`, `bg_status`, `bg_list`, and `bg_kill` tools, sharing at most eight running processes.
+- Instrumented monitors with visible periodic progress, failed-item accounting, fail-fast/continue-on-error policies, and optional cooperative per-item deadlines.
 - No stdin surface: background commands receive EOF and cannot prompt interactively.
 - Separate bounded stdout and stderr tails, plus best-effort private session-lifetime spill logs.
 - Whole-tree termination: POSIX process groups or Windows `taskkill /T`, escalating to force termination.
@@ -39,6 +40,74 @@ Start npm run dev in the background and continue with the implementation.
 ```
 
 Use `/ps` to inspect live stdout/stderr or kill a terminal interactively. Completed terminals remain there for exactly five minutes after settlement, then disappear without disturbing selection of another terminal. The inspector uses `Up`/`Down` to select terminals, `g`/`G` to jump to the first/last terminal, `j`/`k` to scroll output, `t` to switch stdout/stderr, `x` to kill a running terminal, `r` to refresh, and `Esc`, `Ctrl+C`, or `q` to close. With `pi-ui-customization` loaded, editor footer navigation can use `Up`/`Down` to select the running-terminal footer row and `Enter` to open the same view; its accent color is preserved while selected. The model can use `bg_status`, `bg_list`, and `bg_kill` directly. Prefer Pi's regular shell tool for quick commands.
+
+## Monitored batch commands
+
+Use `monitor` instead of `bg_start` for finite commands that emit structured progress. It returns immediately with a normal `bt-*` ID. Progress/final reports are visible in the transcript and delivered to the agent; a live TUI widget and `/ps` show progress while the agent is busy. Ordinary `bg_start` completions remain transcript-hidden.
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `command`, `title` | Required | Shell command and short label |
+| `working_dir` | `null` | Current working directory |
+| `interval_seconds` | `30` | Periodic report interval, including unchanged progress |
+| `timeout_seconds` | `1800` | Extension-enforced whole-command timeout |
+| `error_policy` | `fail-fast` | Or `continue-on-error` |
+| `item_timeout_enabled` | `false` | Enable producer-enforced per-item deadlines |
+| `item_timeout_seconds` | `120` | Item deadline when enabled; setting this alone does **not** enable it |
+
+Durations must be finite, at least one second, and safely representable in milliseconds. Interval may exceed the overall timeout. The overall timeout starts when the child spawns, never resets on progress, and terminates the whole process tree. Settlement is reported without waiting for another interval (subject to normal process/output cleanup). Cancellation with `bg_kill` is `killed`; a timeout is `failed`.
+
+### Structured stdout protocol
+
+Emit newline-delimited JSON with the exact `@@monitor ` prefix at the start of a stdout line:
+
+```text
+@@monitor {"type":"progress","completed":30,"total":100,"message":"Processing documents"}
+@@monitor {"type":"failure","item":"31","message":"Validation failed"}
+@@monitor {"type":"failure","item":"61","reason":"timeout","message":"Exceeded 120 seconds"}
+```
+
+Other stdout and all stderr remain ordinary logs; error-looking prose is not a failure event. Raw event lines remain inspectable in captured output. The last event may omit its trailing newline. Event fields are strict: unknown fields/types, malformed JSON, invalid counts, and oversized events stop the monitor as protocol errors, regardless of error policy.
+
+- `completed` is a cumulative count of **processed items, including failures**, and must not move backward. Failure events do not increment it; the producer reports the updated count.
+- `total` is optional; once supplied it is fixed and must not be exceeded. Counts are nonnegative safe integers. Exit zero with a known incomplete total is still failed.
+- `message` is optional (at most 1,024 UTF-8 bytes). Failure `item` is a required nonempty string (at most 256 UTF-8 bytes); optional `reason` accepts only `timeout`.
+- A protocol line is at most 16 KiB. Large ordinary log lines do not consume unbounded parser memory.
+- No completion event is needed: process settlement determines completion. A successful command with no progress events is allowed and explicitly says “progress not reported”.
+
+**`fail-fast`** records the first failed item and terminates the command. Termination is asynchronous, so the producer must also stop itself if it needs a strict stop-before-next-item guarantee. **`continue-on-error`** lets the producer continue, retaining all distinct failed identities; it does not make an arbitrary script recover from errors. Any reported failure makes the final status failed, even when the process exits zero.
+
+Failure reports show up to ten identities, with diagnostics and a private JSONL log for the complete list when available. Repeated failures for one identity preserve its first record and count once. Safety limits are 10,000 distinct identities and 10 MiB of failure JSONL, sharing the existing session spill budget. Without working log storage, ten records can be preserved in the preview. If further identities cannot be preserved, the task stops with an explicit failure-accounting error and reports the recorded count as incomplete rather than claiming an exact total. Failure logs and settled monitor records expire five minutes after settlement or at session shutdown/reload. Cap/budget exhaustion preserves the pointer to already-recorded failures; a failed append is rolled back to its last committed JSONL boundary before that pointer is offered.
+
+### Optional per-item deadlines require cooperation
+
+The monitor exports these child-only environment variables, overriding ambient values:
+
+```text
+PI_MONITOR_ERROR_POLICY=fail-fast|continue-on-error
+PI_MONITOR_ITEM_TIMEOUT_ENABLED=true|false
+PI_MONITOR_ITEM_TIMEOUT_SECONDS=120
+```
+
+**The command must implement item deadlines and cancellation.** The extension cannot cancel one operation inside an arbitrary shell command and skip to the next. On timeout the producer must cancel and await cleanup, report the failed item with `reason: "timeout"`, then stop or continue according to policy. A bare `Promise.race` that leaves timed-out work running is not sufficient. Per-item deadlines are independent of the extension-enforced overall timeout.
+
+A runnable, cross-platform Node producer is included at [`examples/monitor-batch.mjs`](examples/monitor-batch.mjs). It reads all three settings, uses an abort-aware operation, awaits cancellation before advancing, reports processed counts and timeout identities, and returns a nonzero exit status on any failure. From this repository (or the installed package directory), call:
+
+```json
+{
+  "command": "node examples/monitor-batch.mjs",
+  "title": "Batch progress demo",
+  "working_dir": null,
+  "interval_seconds": 1,
+  "error_policy": "continue-on-error",
+  "item_timeout_enabled": true,
+  "item_timeout_seconds": 1
+}
+```
+
+Item `31` intentionally takes 1.5 seconds, so this example times it out, processes item `32`, and finishes failed with item `31` identified. Omit item-timeout settings to run all three items successfully with deadlines disabled. Replace the example operation with work that genuinely honors its `AbortSignal`.
+
+Intervals govern report creation, not interruption of a streaming agent response: active-run reports wait for safe boundaries, idle reports wake the agent with a follow-up, and undelivered progress coalesces to the latest snapshot. Final reports supersede pending progress. At five-minute terminal expiry, unacknowledged monitor reports are replaced by one bounded, visible session-wide summary of expired reports and unsuccessful outcomes, rather than retaining deleted log pointers or accumulating reports indefinitely. Live TUI state updates independently; aborted/error boundaries do not automatically restart the agent. Monitors share all terminal limits, shell permissions, no-stdin behavior, retention, and shutdown cleanup described below.
 
 ## Completion delivery and caching
 

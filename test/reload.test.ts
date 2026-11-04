@@ -12,7 +12,13 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
-const expectedTools = ["bg_start", "bg_status", "bg_list", "bg_kill"];
+const expectedTools = [
+	"bg_start",
+	"monitor",
+	"bg_status",
+	"bg_list",
+	"bg_kill",
+];
 
 function nodeCommand(script: string) {
 	const encoded = Buffer.from(script).toString("base64");
@@ -86,69 +92,72 @@ function assertToolsRemainExposed(session: {
 	assert.equal(killSchema.properties?.ids?.items?.minLength, 1);
 }
 
-test("background terminal tools remain registered and active after reload", async () => {
-	const agentDir = fs.mkdtempSync(
-		path.join(os.tmpdir(), "pi-background-terminals-reload-"),
-	);
-	fs.writeFileSync(
-		path.join(agentDir, "settings.json"),
-		JSON.stringify({ packages: [packageRoot] }),
-	);
-	const settingsManager = SettingsManager.create(packageRoot, agentDir);
-	const resourceLoader = new DefaultResourceLoader({
-		cwd: packageRoot,
-		agentDir,
-		settingsManager,
-		noSkills: true,
-		noPromptTemplates: true,
-		noThemes: true,
-		noContextFiles: true,
-	});
-
-	try {
-		await resourceLoader.reload();
-		assert.deepEqual(resourceLoader.getExtensions().errors, []);
-		const { session } = await createAgentSession({
+for (const monitored of [false, true])
+	test(`${monitored ? "monitor" : "terminal"} tools remain registered and active after reload`, async () => {
+		const agentDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), "pi-background-terminals-reload-"),
+		);
+		fs.writeFileSync(
+			path.join(agentDir, "settings.json"),
+			JSON.stringify({ packages: [packageRoot] }),
+		);
+		const settingsManager = SettingsManager.create(packageRoot, agentDir);
+		const resourceLoader = new DefaultResourceLoader({
 			cwd: packageRoot,
-			resourceLoader,
+			agentDir,
 			settingsManager,
-			sessionManager: SessionManager.inMemory(),
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
 		});
-		try {
-			assertToolsRemainExposed(session);
-			const start = session.getToolDefinition("bg_start");
-			assert.ok(start);
-			const result = await start.execute(
-				"reload-cleanup",
-				{
-					command: nodeCommand("setInterval(()=>{},1000)"),
-					title: "reload cleanup",
-				},
-				undefined,
-				undefined,
-				{ cwd: packageRoot } as never,
-			);
-			const pid = (result.details as { pid?: number }).pid;
-			assert.ok(pid);
 
-			await session.reload();
+		try {
+			await resourceLoader.reload();
 			assert.deepEqual(resourceLoader.getExtensions().errors, []);
-			assertToolsRemainExposed(session);
-			assert.ok(
-				await poll(() => {
-					try {
-						process.kill(pid, 0);
-						return false;
-					} catch {
-						return true;
-					}
-				}),
-				`pid ${pid} was reaped during reload`,
-			);
+			const { session } = await createAgentSession({
+				cwd: packageRoot,
+				resourceLoader,
+				settingsManager,
+				sessionManager: SessionManager.inMemory(),
+			});
+			try {
+				assertToolsRemainExposed(session);
+				const start = session.getToolDefinition(
+					monitored ? "monitor" : "bg_start",
+				);
+				assert.ok(start);
+				const result = await start.execute(
+					"reload-cleanup",
+					{
+						command: nodeCommand("setInterval(()=>{},1000)"),
+						title: "reload cleanup",
+					},
+					undefined,
+					undefined,
+					{ cwd: packageRoot } as never,
+				);
+				const pid = (result.details as { pid?: number }).pid;
+				assert.ok(pid);
+
+				await session.reload();
+				assert.deepEqual(resourceLoader.getExtensions().errors, []);
+				assertToolsRemainExposed(session);
+				assert.ok(
+					await poll(() => {
+						try {
+							process.kill(pid, 0);
+							return false;
+						} catch {
+							return true;
+						}
+					}),
+					`pid ${pid} was reaped during reload`,
+				);
+			} finally {
+				session.dispose();
+			}
 		} finally {
-			session.dispose();
+			fs.rmSync(agentDir, { recursive: true, force: true });
 		}
-	} finally {
-		fs.rmSync(agentDir, { recursive: true, force: true });
-	}
-});
+	});

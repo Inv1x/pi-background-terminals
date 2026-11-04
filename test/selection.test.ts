@@ -129,6 +129,8 @@ function inspectorHarness(
 		subscribeLifecycle: () => () => {},
 		subscribeTo: () => () => {},
 		requestKill: (id) => kills.push(id),
+		setOnMonitorReport: () => {},
+		setOnMonitorExpired: () => {},
 		setOnSettled: () => {},
 	};
 	const tui = {
@@ -185,6 +187,48 @@ function inspectorHarness(
 		},
 	};
 }
+
+test("monitor inspector exposes progress policies deadlines and failed identities without width overflow", async () => {
+	const base = snapshot("bt-1", "文書");
+	const monitor: TerminalSnapshot["monitor"] = {
+		config: {
+			intervalSeconds: 30,
+			timeoutSeconds: 1800,
+			errorPolicy: "continue-on-error",
+			itemTimeoutEnabled: true,
+			itemTimeoutSeconds: 120,
+		},
+		revision: 1,
+		completed: 30,
+		total: 100,
+		failures: {
+			count: 1,
+			accountingComplete: true,
+			preview: [{ item: "31", reason: "timeout" }],
+		},
+		reason: "item-failure",
+	};
+	const h = inspectorHarness([{ ...base, monitor }], 50);
+	const opened = openTerminalInspector(h.ctx, h.view);
+	try {
+		const c = h.component()!;
+		const text = c.render(140).join("\n");
+		assert.match(text, /30\/100/);
+		assert.match(text, /continue-on-error/);
+		assert.match(text, /120s/);
+		assert.match(text, /31/);
+		assert.match(text, /item-failure/);
+		assert.ok(c.render(20).every((line) => visibleWidth(line) <= 20));
+		h.update([
+			{ ...base, monitor: { ...monitor, completed: 60, revision: 2 } },
+		]);
+		assert.match(c.render(140).join("\n"), /60\/100/);
+		assert.match(c.render(140).join("\n"), /Terminal\s+bt-1/);
+	} finally {
+		closeTerminalInspector(h.view);
+		await opened;
+	}
+});
 
 test("inspector is singleton, focuses on reopen, and closes on abort", async () => {
 	const harness = inspectorHarness([snapshot("bt-1", "alpha")]);

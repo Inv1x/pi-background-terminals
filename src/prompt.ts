@@ -8,6 +8,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { formatElapsed, formatExit, type TerminalSnapshot } from "./domain.ts";
 import { type KillResult, MAX_RUNNING, MAX_TRACKED } from "./manager.ts";
+import {
+	formatMonitorConfiguration,
+	formatMonitorFailures,
+	formatMonitorSummary,
+} from "./monitor-prompt.ts";
 import { sanitizeTerminalLine, sanitizeTerminalText } from "./terminal-text.ts";
 
 /** bg_status stdout tail. */
@@ -85,7 +90,7 @@ export function describeTerminal(snap: TerminalSnapshot) {
 		sanitizeTerminalLine(snap.cwd),
 		`stdout ${formatSize(snap.stdout.totalBytes)}, stderr ${formatSize(snap.stderr.totalBytes)}`,
 	];
-	return `${sanitizeTerminalLine(snap.id)} [${snap.status}] "${sanitizeTerminalLine(snap.title)}" (${details.join(", ")})`;
+	return `${sanitizeTerminalLine(snap.id)} [${snap.status}] "${sanitizeTerminalLine(snap.title)}" (${details.join(", ")})${snap.monitor ? ` · ${formatMonitorSummary(snap.monitor)}` : ""}`;
 }
 
 /** Tail-truncated labeled output section with a pointer at the full log. */
@@ -121,6 +126,8 @@ function outputSection(
 
 export function buildStatusResult(snap: TerminalSnapshot) {
 	let text = describeTerminal(snap);
+	if (snap.monitor)
+		text += `\n${formatMonitorConfiguration(snap.monitor)}\n${formatMonitorFailures(snap.monitor)}`;
 	if (snap.errorText)
 		text += `\nError: ${sanitizeTerminalText(snap.errorText)}`;
 	text += `\n\n${outputSection("stdout", snap.stdout, STATUS_STDOUT_MAX, STATUS_STDOUT_MAX_LINES)}`;
@@ -150,6 +157,8 @@ export function buildKillReport(results: ReadonlyArray<KillResult>) {
 			const id = sanitizeTerminalLine(entry.id);
 			const title = sanitizeTerminalLine(entry.title);
 			const exit = sanitizeTerminalLine(entry.exit);
+			if (entry.monitor)
+				return `${id} "${title}" [${entry.status}] (${exit}) · ${formatMonitorSummary(entry.monitor)}\n${formatMonitorFailures(entry.monitor)}`;
 			if (entry.killed) return `Killed ${id} "${title}" (${exit}).`;
 			if (entry.wasRunning) {
 				// The natural exit won the race with the kill signal.

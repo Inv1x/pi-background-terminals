@@ -1,4 +1,5 @@
 import type { TerminalSnapshot } from "./domain.ts";
+import type { MonitorSnapshot } from "./monitor-types.ts";
 
 /** Only the prebuilt, bounded model payload is retained, never a UI snapshot. */
 export interface CompletionResult {
@@ -12,6 +13,11 @@ export interface CompletionResult {
 		readonly status: TerminalSnapshot["status"];
 		readonly exitCode?: number;
 		readonly signal?: string;
+		readonly kind?: "monitor-progress" | "monitor-final" | "monitor-expiry";
+		readonly revision?: number;
+		readonly monitor?: MonitorSnapshot;
+		readonly createdAt?: number;
+		readonly settledAt?: number;
 	};
 }
 
@@ -28,13 +34,19 @@ export function createCompletionDelivery() {
 	const sending = new Set<CompletionResult>();
 	let stopped = false;
 	let allowIdleWakeup = true;
+	let expiredCount = 0;
+	let expiredUnsuccessful = 0;
 
 	const eligible = () =>
 		[...pending.values()].filter(
 			(result) => !holds.has(result.id) && !sending.has(result),
 		);
-	const consume = (ids: Iterable<string>) => {
-		for (const id of ids) pending.delete(id);
+	const observeRevision = (id: string, revision?: number) => {
+		const current = pending.get(id);
+		if (current?.details.kind) {
+			if (revision !== undefined && current.details.revision === revision)
+				pending.delete(id);
+		} else if (current) pending.delete(id);
 	};
 	const acknowledge = (deliveryIds: Iterable<string>) => {
 		const committed = new Set(deliveryIds);
@@ -47,23 +59,76 @@ export function createCompletionDelivery() {
 		startSession() {
 			stopped = false;
 			allowIdleWakeup = true;
+			expiredCount = 0;
+			expiredUnsuccessful = 0;
+		},
+		/** Manager retention owns monitor report lifetime as well as its logs. */
+		expireMonitor(id: string) {
+			const result = pending.get(id);
+			if (
+				stopped ||
+				!result ||
+				!["monitor-progress", "monitor-final"].includes(
+					result.details.kind ?? "",
+				)
+			)
+				return false;
+			pending.delete(id);
+			sending.delete(result);
+			expiredCount = Math.min(Number.MAX_SAFE_INTEGER, expiredCount + 1);
+			if (result.details.status !== "done")
+				expiredUnsuccessful = Math.min(
+					Number.MAX_SAFE_INTEGER,
+					expiredUnsuccessful + 1,
+				);
+			const summaryId = "monitor-expiry-summary";
+			pending.set(summaryId, {
+				id: summaryId,
+				content: `Since session start, ${expiredCount} unacknowledged monitor reports expired at the five-minute terminal retention limit (${expiredUnsuccessful} unsuccessful). Per-item details and failure logs for these expired monitors are no longer retained. This summary replaces expired reports to keep pending delivery bounded.`,
+				details: {
+					deliveryId: `${result.details.deliveryId}:expiry:${expiredCount}`,
+					id: summaryId,
+					title: "Expired monitor reports",
+					kind: "monitor-expiry",
+					revision: expiredCount,
+					status: expiredUnsuccessful ? "failed" : "done",
+				},
+			});
+			return true;
 		},
 		startRun() {
 			allowIdleWakeup = true;
 		},
 		defer(result: CompletionResult) {
-			if (!stopped) pending.set(result.id, result);
+			if (stopped) return;
+			const current = pending.get(result.id);
+			if (
+				current?.details.kind &&
+				result.details.kind &&
+				(current.details.kind === "monitor-final" ||
+					(result.details.revision ?? 0) <= (current.details.revision ?? 0))
+			)
+				return;
+			pending.set(result.id, result);
 		},
-		/** Successful status/kill observation consumes automatic delivery. */
-		observe(snapshot: Pick<TerminalSnapshot, "id" | "status">) {
-			if (snapshot.status !== "running") consume([snapshot.id]);
+		/** Observe exactly the monitor revision returned, never a newer report. */
+		observe(
+			snapshot: Pick<TerminalSnapshot, "id" | "status"> & {
+				monitor?: Pick<MonitorSnapshot, "revision">;
+			},
+		) {
+			if (snapshot.monitor)
+				observeRevision(snapshot.id, snapshot.monitor.revision);
+			else if (snapshot.status !== "running") observeRevision(snapshot.id);
 		},
 		/** Reserve results while a tool may return them; release is idempotent. */
 		reserve(ids: Iterable<string>) {
 			const unique = [...new Set(ids)];
 			for (const id of unique) holds.set(id, (holds.get(id) ?? 0) + 1);
 			let released = false;
-			return (observed: boolean) => {
+			return (
+				observed: boolean | readonly { id: string; revision?: number }[],
+			) => {
 				if (released) return;
 				released = true;
 				for (const id of unique) {
@@ -71,7 +136,13 @@ export function createCompletionDelivery() {
 					if (count <= 0) holds.delete(id);
 					else holds.set(id, count);
 				}
-				if (observed) consume(unique);
+				if (observed === true) {
+					for (const id of unique) observeRevision(id);
+				} else if (observed !== false) {
+					for (const item of observed)
+						if (unique.includes(item.id))
+							observeRevision(item.id, item.revision);
+				}
 			};
 		},
 		acknowledge,

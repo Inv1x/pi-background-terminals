@@ -72,7 +72,10 @@ function assertTerminalLiteral(text: string) {
 	assert.doesNotMatch(text, /[\u001b\u009b\u0000\u202A-\u202E\u2066-\u2069]/);
 }
 
-function createBoundaryHarness() {
+function createBoundaryHarness(
+	options: { mode?: "tui" | "rpc" | "json" | "print"; hasUI?: boolean } = {},
+) {
+	const widgets = new Map<string, unknown>();
 	const handlers = new Map<string, ExtensionHandler[]>();
 	const tools = new Map<string, ToolDefinition>();
 	const messages: Array<{ message: unknown; options: unknown }> = [];
@@ -112,8 +115,8 @@ function createBoundaryHarness() {
 
 	const ctx = {
 		cwd: process.cwd(),
-		mode: "json",
-		hasUI: false,
+		mode: options.mode ?? "json",
+		hasUI: options.hasUI ?? false,
 		isIdle: () => idle,
 		sessionManager: manager,
 		tools: [],
@@ -123,6 +126,9 @@ function createBoundaryHarness() {
 		ui: {
 			theme: { fg: (_color: string, text: string) => text },
 			setStatus: () => {},
+			setWidget: (key: string, content: unknown) => {
+				widgets.set(key, content);
+			},
 			notify: () => {},
 		},
 	} as unknown as ExtensionToolContext;
@@ -160,6 +166,7 @@ function createBoundaryHarness() {
 		ctx,
 		tools,
 		messages,
+		widgets,
 		emit,
 		failNextSend() {
 			failNextSend = true;
@@ -169,6 +176,206 @@ function createBoundaryHarness() {
 		},
 	};
 }
+
+test("busy agent live widget precedes boundary delivery and is removed at settlement", async () => {
+	const h = createBoundaryHarness({ mode: "tui", hasUI: true });
+	await h.emit("session_start");
+	try {
+		const r = await h.tools.get("monitor")!.execute(
+			"mon",
+			{
+				command: nodeCommand(
+					`console.log('@@monitor {"type":"progress","completed":30,"total":100}');setInterval(()=>{},1000)`,
+				),
+				title: "batch",
+				working_dir: null,
+				interval_seconds: 1,
+			},
+			undefined,
+			undefined,
+			h.ctx,
+		);
+		assert.ok(await poll(() => !!h.widgets.get("background-monitors")));
+		assert.equal(h.messages.length, 0);
+		const factory = h.widgets.get("background-monitors") as (
+			...args: unknown[]
+		) => { render(width: number): string[] };
+		const component = factory({}, plainTheme);
+		assert.match(component.render(80).join("\n"), /30\/100/);
+		assert.ok(component.render(20).every((line) => line.length <= 20));
+		const progress = await h.emit("turn_end");
+		assert.ok(
+			progress?.entries?.some((e) => e.type === "custom_message" && e.display),
+		);
+		const id = (r.details as { id: string }).id;
+		await h.tools
+			.get("bg_kill")!
+			.execute("kill", { ids: [id] }, undefined, undefined, h.ctx);
+		assert.equal(h.widgets.get("background-monitors"), undefined);
+	} finally {
+		await h.emit("session_shutdown");
+		assert.equal(h.widgets.get("background-monitors"), undefined);
+	}
+});
+for (const mode of ["json", "print", "rpc"] as const)
+	test(`${mode} monitor does not install terminal widgets`, async () => {
+		const h = createBoundaryHarness({ mode, hasUI: mode === "rpc" });
+		await h.emit("session_start");
+		try {
+			await h.tools.get("monitor")!.execute(
+				"mon",
+				{
+					command: nodeCommand("setInterval(()=>{},1000)"),
+					title: "no ui",
+					working_dir: null,
+					interval_seconds: 1,
+				},
+				undefined,
+				undefined,
+				h.ctx,
+			);
+			await new Promise((r) => setTimeout(r, 1100));
+			assert.equal(h.widgets.size, 0);
+		} finally {
+			await h.emit("session_shutdown");
+			assert.equal(h.widgets.size, 0);
+		}
+	});
+
+test("monitor defaults and final reports are visible at safe boundaries", async () => {
+	const h = createBoundaryHarness();
+	await h.emit("session_start");
+	try {
+		const tool = h.tools.get("monitor");
+		assert.ok(tool);
+		assert.deepEqual(tool.constrainedSampling, {
+			type: "json_schema",
+			strict: "prefer",
+		});
+		const args = {
+			command: nodeCommand(
+				`console.log('@@monitor {"type":"progress","completed":100,"total":100}')`,
+			),
+			title: "batch",
+			working_dir: null,
+		};
+		const r = await tool.execute("mon", args, undefined, undefined, h.ctx);
+		const details = r.details as {
+			id: string;
+			monitor: {
+				config: {
+					intervalSeconds: number;
+					timeoutSeconds: number;
+					itemTimeoutEnabled: boolean;
+					itemTimeoutSeconds: number;
+				};
+			};
+		};
+		assert.equal(details.monitor.config.intervalSeconds, 30);
+		assert.equal(details.monitor.config.timeoutSeconds, 1800);
+		assert.equal(details.monitor.config.itemTimeoutEnabled, false);
+		assert.equal(details.monitor.config.itemTimeoutSeconds, 120);
+		assert.ok(
+			await poll(async () => {
+				const list = await h.tools
+					.get("bg_list")!
+					.execute("list", {}, undefined, undefined, h.ctx);
+				return (
+					(list.details as { terminals: { status: string }[] }).terminals[0]
+						?.status !== "running"
+				);
+			}),
+		);
+		const draft = await h.emit("turn_end");
+		const report = draft?.entries?.find(
+			(e) =>
+				e.type === "custom_message" &&
+				e.customType === "background-monitor-report",
+		);
+		assert.ok(report && report.type === "custom_message");
+		assert.equal(report.display, true);
+		assert.match(String(report.content), /100\/100/);
+		await h.emit("turn_end");
+		assert.equal(
+			h.messages.filter(
+				(m) =>
+					(m.message as { customType?: string }).customType ===
+					"background-monitor-report",
+			).length,
+			1,
+		);
+	} finally {
+		await h.emit("session_shutdown");
+	}
+});
+test("monitor invalid durations and directory cannot spawn and override alone never enables item timeout", async () => {
+	const h = createBoundaryHarness();
+	await h.emit("session_start");
+	try {
+		const tool = h.tools.get("monitor");
+		assert.ok(tool);
+		for (const timeout of [NaN, Infinity, 0, Number.MAX_VALUE])
+			await assert.rejects(
+				tool.execute(
+					"invalid",
+					{
+						command: 'node -e ""',
+						title: "bad",
+						working_dir: null,
+						timeout_seconds: timeout,
+					},
+					undefined,
+					undefined,
+					h.ctx,
+				),
+			);
+		await assert.rejects(
+			tool.execute(
+				"invalid",
+				{
+					command: 'node -e ""',
+					title: "bad",
+					working_dir: "/definitely-missing-monitor-cwd",
+				},
+				undefined,
+				undefined,
+				h.ctx,
+			),
+			/directory/,
+		);
+		const r = await tool.execute(
+			"override",
+			{
+				command: nodeCommand("setInterval(()=>{},1000)"),
+				title: "override",
+				working_dir: null,
+				item_timeout_seconds: 5,
+			},
+			undefined,
+			undefined,
+			h.ctx,
+		);
+		const d = r.details as {
+			id: string;
+			monitor: {
+				config: { itemTimeoutEnabled: boolean; itemTimeoutSeconds: number };
+			};
+		};
+		assert.equal(d.monitor.config.itemTimeoutEnabled, false);
+		assert.equal(d.monitor.config.itemTimeoutSeconds, 5);
+		const killed = await h.tools
+			.get("bg_kill")!
+			.execute("kill", { ids: [d.id] }, undefined, undefined, h.ctx);
+		assert.match(
+			String(killed.content[0].type === "text" ? killed.content[0].text : ""),
+			/cancelled/,
+		);
+		const draft = await h.emit("turn_end");
+		assert.equal(draft, undefined);
+	} finally {
+		await h.emit("session_shutdown");
+	}
+});
 
 test("all extension tool call/result render paths reject title and process-output injection", async (t) => {
 	if (process.platform === "win32") {

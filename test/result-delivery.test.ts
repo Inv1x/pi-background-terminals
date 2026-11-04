@@ -20,6 +20,87 @@ const completed = {
 };
 const idle = { isIdle: true, persisted: [] };
 
+function monitorResult(revision: number, final = false): CompletionResult {
+	const base = result("monitor", `monitor-${revision}`);
+	return {
+		...base,
+		details: {
+			...base.details,
+			kind: final ? "monitor-final" : "monitor-progress",
+			revision,
+			status: final ? "done" : "running",
+		},
+	};
+}
+test("newest progress coalesces and old observations cannot consume final", () => {
+	const d = createCompletionDelivery();
+	for (let n = 1; n <= 1000; n++) d.defer(monitorResult(n));
+	assert.deepEqual(
+		d.propose(completed).map((r) => r.details.revision),
+		[1000],
+	);
+	const final = monitorResult(1001, true);
+	d.defer(final);
+	d.defer(monitorResult(999));
+	d.acknowledge(["monitor-1000"]);
+	d.observe({ id: "monitor", status: "running", monitor: { revision: 1000 } });
+	assert.deepEqual(d.propose(completed), [final]);
+	d.observe({ id: "monitor", status: "done", monitor: { revision: 1001 } });
+	assert.deepEqual(d.propose(completed), []);
+});
+test("current running observation consumes only its revision and stale sends preserve replacements", () => {
+	const d = createCompletionDelivery(),
+		p = monitorResult(1);
+	d.defer(p);
+	assert.deepEqual(d.idle(idle), [p]);
+	const next = monitorResult(2);
+	d.defer(next);
+	d.sent(p, true);
+	assert.deepEqual(d.propose(completed), [next]);
+	d.observe({ id: "monitor", status: "running", monitor: { revision: 2 } });
+	assert.deepEqual(d.propose(completed), []);
+});
+test("exact reservation observation never consumes a newer monitor revision", () => {
+	const d = createCompletionDelivery(),
+		release = d.reserve(["monitor"]);
+	d.defer(monitorResult(3, true));
+	release([{ id: "monitor", revision: 1 }]);
+	assert.equal(d.propose(completed).length, 1);
+	d.propose({ ...completed, outcome: "aborted" });
+	assert.deepEqual(d.idle(idle), []);
+	d.startRun();
+	assert.equal(d.propose(completed).length, 1);
+});
+
+test("expired monitor finals are bounded across retention cycles and summarized visibly", () => {
+	const d = createCompletionDelivery();
+	d.propose({ ...completed, outcome: "aborted" });
+	for (let cycle = 0; cycle < 100; cycle++) {
+		const id = `expired-${cycle}`,
+			r = monitorResult(cycle + 1, true);
+		d.defer({
+			...r,
+			id,
+			details: { ...r.details, id, status: cycle % 2 ? "failed" : "done" },
+		});
+		assert.equal(d.expireMonitor(id), true);
+	}
+	assert.deepEqual(d.idle(idle), []);
+	d.startRun();
+	const pending = d.propose(completed);
+	assert.equal(pending.length, 1);
+	assert.equal(pending[0].details.kind, "monitor-expiry");
+	assert.match(pending[0].content, /100/);
+	assert.match(pending[0].content, /50 unsuccessful/);
+	assert.doesNotMatch(pending[0].content, /failures\.jsonl/);
+	const ordinary = result("ordinary");
+	d.defer(ordinary);
+	assert.equal(d.expireMonitor(ordinary.id), false);
+	assert.equal(d.propose(completed).length, 2);
+	d.acknowledge([pending[0].details.deliveryId]);
+	assert.deepEqual(d.propose(completed), [ordinary]);
+});
+
 test("draft deduplication never acknowledges rejected or replaced proposals", () => {
 	const delivery = createCompletionDelivery();
 	const first = result("bt-1");

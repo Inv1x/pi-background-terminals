@@ -1,4 +1,5 @@
 /** Domain model for one session-scoped background terminal. */
+import type { MonitorSnapshot } from "./monitor-types.ts";
 
 export type TerminalStatus = "running" | "done" | "failed" | "killed";
 
@@ -21,6 +22,7 @@ export interface TerminalSnapshot {
 	readonly exitCode?: number;
 	readonly signal?: string;
 	readonly errorText?: string;
+	readonly monitor?: MonitorSnapshot;
 	readonly stdout: OutputView;
 	readonly stderr: OutputView;
 }

@@ -10,6 +10,14 @@ import {
 	type TerminalStatus,
 	UnknownTerminalError,
 } from "./domain.ts";
+import { createFailureLedger, type FailureLedger } from "./monitor-failures.ts";
+import { createMonitorParser } from "./monitor-protocol.ts";
+import { createMonitorState, validateMonitorConfig } from "./monitor-state.ts";
+import type {
+	MonitorConfig,
+	MonitorReason,
+	MonitorSnapshot,
+} from "./monitor-types.ts";
 import { OutputBuffer } from "./output.ts";
 import { sanitizeTerminalLine } from "./terminal-text.ts";
 
@@ -65,6 +73,13 @@ interface SpillState {
 }
 
 interface Entry {
+	monitor?: {
+		state: ReturnType<typeof createMonitorState>;
+		parser: ReturnType<typeof createMonitorParser>;
+		ledger: FailureLedger;
+		tickTimer?: ReturnType<typeof setTimeout>;
+		deadlineTimer?: ReturnType<typeof setTimeout>;
+	};
 	snapshot: MutableSnapshot;
 	child: ChildProcess;
 	stdoutBuf: OutputBuffer;
@@ -85,12 +100,14 @@ interface Entry {
 }
 
 export interface StartOptions {
+	readonly monitor?: MonitorConfig;
 	readonly command: string;
 	readonly title: string;
 	readonly cwd: string;
 }
 
 export interface KillResult {
+	readonly monitor?: MonitorSnapshot;
 	readonly id: string;
 	readonly title: string;
 	readonly status: TerminalStatus;
@@ -110,12 +127,21 @@ export interface TerminalReadModel {
 	subscribeLifecycle(listener: () => void): () => void;
 	subscribeTo(id: string, listener: () => void): () => void;
 	requestKill(id: string): void;
+	setOnMonitorReport(
+		hook: ((snap: TerminalSnapshot) => void) | undefined,
+	): void;
+	setOnMonitorExpired(hook: ((id: string) => void) | undefined): void;
 	setOnSettled(
 		hook: ((snap: TerminalSnapshot, killPending: boolean) => void) | undefined,
 	): void;
 }
 
 export interface TerminalManagerOptions {
+	readonly monitorClock?: {
+		now(): number;
+		setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>;
+		clearTimeout(handle: ReturnType<typeof setTimeout>): void;
+	};
 	/** Test/integration overrides; production callers use the bounded defaults. */
 	readonly maxTracked?: number;
 	readonly settledRetentionMs?: number;
@@ -176,6 +202,7 @@ export function detachTerminalSnapshot(
 		exitCode: snapshot.exitCode,
 		signal: snapshot.signal,
 		errorText: snapshot.errorText,
+		...(snapshot.monitor ? { monitor: structuredClone(snapshot.monitor) } : {}),
 		stdout: { ...stdout },
 		stderr: { ...stderr },
 	};
@@ -195,6 +222,7 @@ function completionSnapshot(entry: Entry): TerminalSnapshot {
 		exitCode: snapshot.exitCode,
 		signal: snapshot.signal,
 		errorText: snapshot.errorText,
+		...(snapshot.monitor ? { monitor: structuredClone(snapshot.monitor) } : {}),
 		stdout: entry.stdoutBuf.tail(COMPLETION_RETAINED_PER_STREAM),
 		stderr: entry.stderrBuf.tail(COMPLETION_RETAINED_PER_STREAM),
 	};
@@ -316,6 +344,25 @@ export function createTerminalManager(
 	let spillDir: string | undefined | null;
 	let spillBytes = 0;
 	const posixGroups = new Set<number>();
+	const monitorClock: NonNullable<TerminalManagerOptions["monitorClock"]> =
+		options.monitorClock ?? {
+			now: Date.now,
+			setTimeout: (callback, ms) => setTimeout(callback, ms),
+			clearTimeout,
+		};
+	let onMonitorReport: ((snap: TerminalSnapshot) => void) | undefined;
+	let onMonitorExpired: ((id: string) => void) | undefined;
+	const clearMonitorTimers = (entry: Entry) => {
+		if (!entry.monitor) return;
+		for (const timer of [
+			entry.monitor.tickTimer,
+			entry.monitor.deadlineTimer,
+		]) {
+			if (timer !== undefined) monitorClock.clearTimeout(timer);
+		}
+		entry.monitor.tickTimer = undefined;
+		entry.monitor.deadlineTimer = undefined;
+	};
 	let onSettled:
 		| ((snap: TerminalSnapshot, killPending: boolean) => void)
 		| undefined;
@@ -492,6 +539,8 @@ export function createTerminalManager(
 	};
 
 	const cleanupEntryResources = (entry: Entry) => {
+		clearMonitorTimers(entry);
+		entry.monitor?.ledger.dispose();
 		if (entry.exitCleanupTimer) clearTimeout(entry.exitCleanupTimer);
 		entry.exitCleanupTimer = undefined;
 		if (entry.retentionTimer) clearTimeout(entry.retentionTimer);
@@ -510,6 +559,13 @@ export function createTerminalManager(
 			return;
 		entries.delete(id);
 		cleanupEntryResources(entry);
+		if (entry.monitor && !disposed) {
+			try {
+				onMonitorExpired?.(id);
+			} catch {
+				/* Retention cannot depend on host delivery. */
+			}
+		}
 		// Global subscribers include every open /ps inspector. Notify after the
 		// removal so id-based selection can reconcile without jumping needlessly.
 		notifyLifecycle(id);
@@ -540,13 +596,20 @@ export function createTerminalManager(
 		const snapshot = entry.snapshot;
 		if (snapshot.status !== "running") return;
 		snapshot.settledAt = Date.now();
-		snapshot.status = entry.killSignaled
-			? "killed"
-			: entry.processErrored
-				? "failed"
-				: snapshot.exitCode === 0
-					? "done"
-					: "failed";
+		clearMonitorTimers(entry);
+		const monitorFinal = entry.monitor?.state.finalize({
+			exitCode: snapshot.exitCode,
+			processErrored: entry.processErrored,
+		});
+		snapshot.status = monitorFinal
+			? monitorFinal.status
+			: entry.killSignaled
+				? "killed"
+				: entry.processErrored
+					? "failed"
+					: snapshot.exitCode === 0
+						? "done"
+						: "failed";
 		const killPending = (killInterest.get(snapshot.id) ?? 0) > 0;
 		entry.outputFrozen = true;
 		if (entry.stdoutData) entry.child.stdout?.off("data", entry.stdoutData);
@@ -567,6 +630,7 @@ export function createTerminalManager(
 
 	const settleAfterFlush = (entry: Entry) => {
 		if (entry.snapshot.status !== "running") return entry.settled.promise;
+		entry.monitor?.parser.finish();
 		entry.settling ??= flushSpills(entry).then(() => settle(entry));
 		return entry.settling;
 	};
@@ -574,6 +638,7 @@ export function createTerminalManager(
 	const forceSettlement = (entry: Entry) => {
 		if (entry.snapshot.status !== "running") return entry.settled.promise;
 		entry.settling ??= (async () => {
+			entry.monitor?.parser.finish();
 			entry.outputFrozen = true;
 			if (entry.stdoutData) entry.child.stdout?.off("data", entry.stdoutData);
 			if (entry.stderrData) entry.child.stderr?.off("data", entry.stderrData);
@@ -605,7 +670,12 @@ export function createTerminalManager(
 		if (!posixGroupExists(pid)) posixGroups.delete(pid);
 	};
 
-	const terminateEntry = (entry: Entry) => {
+	const terminateEntry = (
+		entry: Entry,
+		reason: MonitorReason = "cancelled",
+	) => {
+		if (entry.snapshot.status === "running") entry.monitor?.state.stop(reason);
+		clearMonitorTimers(entry);
 		entry.termination ??= (async () => {
 			if (!entry.stdioClosed) {
 				entry.killSignaled ||=
@@ -647,6 +717,7 @@ export function createTerminalManager(
 	};
 
 	const start = async (options: StartOptions) => {
+		if (options.monitor) validateMonitorConfig(options.monitor);
 		if (disposed) {
 			throw new SpawnError("Background terminal manager is shutting down.");
 		}
@@ -666,7 +737,20 @@ export function createTerminalManager(
 		try {
 			child = spawn(shell, args, {
 				cwd: options.cwd,
-				env: backgroundProcessEnvironment(),
+				env: {
+					...backgroundProcessEnvironment(),
+					...(options.monitor
+						? {
+								PI_MONITOR_ERROR_POLICY: options.monitor.errorPolicy,
+								PI_MONITOR_ITEM_TIMEOUT_ENABLED: String(
+									options.monitor.itemTimeoutEnabled,
+								),
+								PI_MONITOR_ITEM_TIMEOUT_SECONDS: String(
+									options.monitor.itemTimeoutSeconds,
+								),
+							}
+						: {}),
+				},
 				stdio: ["ignore", "pipe", "pipe"],
 				detached: process.platform !== "win32",
 				windowsHide: true,
@@ -717,6 +801,99 @@ export function createTerminalManager(
 			stdioClosed: false,
 			outputFrozen: false,
 		};
+		if (options.monitor) {
+			const dir = resolveSpillDir();
+			const ledger = createFailureLedger({
+				path: dir ? path.join(dir, `${id}.failures.jsonl`) : undefined,
+				reserveBytes(bytes) {
+					if (spillBytes + bytes > maxSpillBytesPerSession) return false;
+					spillBytes += bytes;
+					return true;
+				},
+				releaseBytes(bytes) {
+					spillBytes = Math.max(0, spillBytes - bytes);
+				},
+			});
+			const state = createMonitorState(options.monitor, ledger);
+			const parser = createMonitorParser({
+				onEvent(event) {
+					const result = state.accept(event);
+					if (result.error) appendError(snapshot, result.error);
+					if (result.stop) void terminateEntry(entry, result.stop);
+				},
+				onError(message) {
+					appendError(snapshot, message);
+					void terminateEntry(entry, "protocol-error");
+				},
+			});
+			entry.monitor = { state, parser, ledger };
+			Object.defineProperty(snapshot, "monitor", {
+				enumerable: true,
+				get: () => state.snapshot(),
+			});
+			child.once("spawn", () => {
+				if (
+					disposed ||
+					entry.exited ||
+					snapshot.status !== "running" ||
+					state.snapshot().reason
+				)
+					return;
+				const startedAt = monitorClock.now();
+				const config = state.snapshot().config;
+				const schedule = (
+					deadline: number,
+					callback: () => void,
+				): ReturnType<typeof setTimeout> => {
+					const timer = monitorClock.setTimeout(
+						callback,
+						Math.max(0, Math.min(2_147_483_647, deadline - monitorClock.now())),
+					);
+					timer.unref?.();
+					return timer;
+				};
+				let nextTick = startedAt + config.intervalSeconds * 1000;
+				const tick = () => {
+					if (
+						disposed ||
+						entry.exited ||
+						snapshot.status !== "running" ||
+						state.snapshot().reason
+					)
+						return;
+					if (monitorClock.now() < nextTick) {
+						entry.monitor!.tickTimer = schedule(nextTick, tick);
+						return;
+					}
+					state.tick();
+					notify(id);
+					try {
+						onMonitorReport?.(completionSnapshot(entry));
+					} catch {
+						/* UI/delivery cannot break supervision. */
+					}
+					nextTick = monitorClock.now() + config.intervalSeconds * 1000;
+					if (
+						!entry.exited &&
+						snapshot.status === "running" &&
+						!state.snapshot().reason
+					)
+						entry.monitor!.tickTimer = schedule(nextTick, tick);
+				};
+				const deadline = startedAt + config.timeoutSeconds * 1000;
+				const expire = () => {
+					if (disposed || entry.exited || snapshot.status !== "running") return;
+					if (monitorClock.now() < deadline)
+						entry.monitor!.deadlineTimer = schedule(deadline, expire);
+					else void terminateEntry(entry, "timeout");
+				};
+				entry.monitor!.tickTimer = schedule(
+					startedAt + config.intervalSeconds * 1000,
+					tick,
+				);
+				entry.monitor!.deadlineTimer = schedule(deadline, expire);
+			});
+		}
 		entries.set(id, entry);
 		runningCount++;
 		if (process.platform !== "win32" && child.pid) posixGroups.add(child.pid);
@@ -725,6 +902,7 @@ export function createTerminalManager(
 		entry.stdoutData = (chunk: string) => {
 			if (entry.outputFrozen || snapshot.status !== "running") return;
 			if (!stdoutBuf.push(chunk)) child.stdout?.pause();
+			entry.monitor?.parser.push(chunk);
 			notify(id);
 		};
 		child.stdout?.on("data", entry.stdoutData);
@@ -736,6 +914,7 @@ export function createTerminalManager(
 		};
 		child.stderr?.on("data", entry.stderrData);
 		child.once("error", (error) => {
+			clearMonitorTimers(entry);
 			entry.exited = true;
 			if (snapshot.status !== "running") return;
 			entry.processErrored = true;
@@ -743,6 +922,7 @@ export function createTerminalManager(
 			void settleAfterFlush(entry);
 		});
 		child.once("exit", (code, signal) => {
+			clearMonitorTimers(entry);
 			entry.exited = true;
 			if (snapshot.status !== "running") return;
 			snapshot.exitCode = code ?? undefined;
@@ -751,13 +931,14 @@ export function createTerminalManager(
 				entry.exitCleanupTimer = setTimeout(() => {
 					entry.exitCleanupTimer = undefined;
 					if (!entry.stdioClosed && snapshot.status === "running") {
-						void terminateEntry(entry);
+						void terminateEntry(entry, "process-error");
 					}
 				}, SETTLE_GRACE_MS);
 				entry.exitCleanupTimer.unref?.();
 			}
 		});
 		child.once("close", (code, signal) => {
+			clearMonitorTimers(entry);
 			entry.exited = true;
 			entry.stdioClosed = true;
 			if (snapshot.status === "running") {
@@ -814,6 +995,9 @@ export function createTerminalManager(
 					id: entry.snapshot.id,
 					title: entry.snapshot.title,
 					status: entry.snapshot.status,
+					...(entry.snapshot.monitor
+						? { monitor: structuredClone(entry.snapshot.monitor) }
+						: {}),
 					wasRunning,
 					killed: wasRunning && entry.snapshot.status === "killed",
 					exit: formatExit(entry.snapshot),
@@ -888,6 +1072,12 @@ export function createTerminalManager(
 		requestKill: (id) => {
 			const entry = entries.get(id);
 			if (entry) void terminateEntry(entry);
+		},
+		setOnMonitorReport: (hook) => {
+			onMonitorReport = hook;
+		},
+		setOnMonitorExpired: (hook) => {
+			onMonitorExpired = hook;
 		},
 		setOnSettled: (hook) => {
 			onSettled = hook;
