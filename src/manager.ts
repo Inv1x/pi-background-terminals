@@ -248,6 +248,9 @@ function killTree(child: ChildProcess, signal: NodeJS.Signals) {
 				{ stdio: "ignore", windowsHide: true },
 			);
 			const fallback = () => {
+				// Killing cmd.exe alone loses the root PID needed by taskkill /T /F.
+				// Keep it alive for escalation if the graceful tree request fails.
+				if (signal !== "SIGKILL") return;
 				try {
 					child.kill(signal);
 				} catch {
@@ -261,6 +264,7 @@ function killTree(child: ChildProcess, signal: NodeJS.Signals) {
 			killer.unref();
 			return;
 		} catch {
+			if (signal !== "SIGKILL") return;
 			// Fall through to direct termination.
 		}
 	}

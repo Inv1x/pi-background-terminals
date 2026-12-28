@@ -40,6 +40,7 @@ jobs:
       - run: npm pack --dry-run
 
   windows:
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:

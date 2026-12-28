@@ -8,7 +8,7 @@
 
 ### Patch Changes
 
-- Preserve embedded quotes in Windows shell commands so background terminals and monitors receive the expected output.
+- Preserve embedded quotes in Windows shell commands and keep the shell available for whole-tree termination when graceful cancellation fails.
 
 ## 0.3.0
 
