@@ -9,6 +9,12 @@ permissions:
 
 jobs:
   verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        pi: ["1.4.0", "1.8.0"]
+    env:
+      PI_COMPAT_VERSION: ${{ matrix.pi }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -19,13 +25,27 @@ jobs:
           node-version: 22.19.0
           cache: npm
       - run: npm ci
-      - name: Verify the Pi 1.4.0 dependency tree
+      - name: Verify the pinned Pi dependency tree
+        if: matrix.pi == '1.4.0'
         run: npm ls @earendil-works/pi-coding-agent @earendil-works/pi-tui
+      - name: Install the compatibility SDK without changing dependency pins
+        if: matrix.pi != '1.4.0'
+        run: npm install --no-save @earendil-works/pi-coding-agent@${{ matrix.pi }} @earendil-works/pi-tui@${{ matrix.pi }}
+      - name: Verify the installed Pi SDK versions
+        run: >-
+          node -e "for (const name of ['pi-coding-agent', 'pi-tui'])
+          require('node:assert/strict').equal(require('./node_modules/@earendil-works/' + name + '/package.json').version, process.env.PI_COMPAT_VERSION, name)"
       - run: npm run release:status -- --since origin/main
       - run: npm run verify
       - run: npm pack --dry-run
 
   windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        pi: ["1.4.0", "1.8.0"]
+    env:
+      PI_COMPAT_VERSION: ${{ matrix.pi }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -34,8 +54,16 @@ jobs:
           node-version: 22.19.0
           cache: npm
       - run: npm ci
-      - name: Verify the Pi 1.4.0 dependency tree
+      - name: Verify the pinned Pi dependency tree
+        if: matrix.pi == '1.4.0'
         run: npm ls @earendil-works/pi-coding-agent @earendil-works/pi-tui
+      - name: Install the compatibility SDK without changing dependency pins
+        if: matrix.pi != '1.4.0'
+        run: npm install --no-save @earendil-works/pi-coding-agent@${{ matrix.pi }} @earendil-works/pi-tui@${{ matrix.pi }}
+      - name: Verify the installed Pi SDK versions
+        run: >-
+          node -e "for (const name of ['pi-coding-agent', 'pi-tui'])
+          require('node:assert/strict').equal(require('./node_modules/@earendil-works/' + name + '/package.json').version, process.env.PI_COMPAT_VERSION, name)"
       - run: npm run check
       - run: npm run typecheck
       # Cross-platform boundary coverage exercises cmd.exe spawning and taskkill;

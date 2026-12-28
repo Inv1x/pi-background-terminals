@@ -3,6 +3,7 @@ import test from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { renderTerminalResultMessage } from "../src/result-renderer.ts";
+import { messageRenderOptions } from "./fixtures/message-render-options.ts";
 
 const theme = {
 	fg: (_color: string, text: string) => text,
@@ -28,7 +29,7 @@ const message: Parameters<typeof renderTerminalResultMessage>[0] = {
 function render(expanded: boolean, outputPad = 0) {
 	const component = renderTerminalResultMessage(
 		message,
-		{ expanded, outputPad },
+		messageRenderOptions(expanded, outputPad),
 		theme,
 	);
 	assert.ok(component);
@@ -58,7 +59,7 @@ test("completion renderer sanitizes metadata controls", () => {
 	};
 	const component = renderTerminalResultMessage(
 		unsafeMessage,
-		{ expanded: true, outputPad: 0 },
+		messageRenderOptions(true, 0),
 		theme,
 	);
 	assert.ok(component);

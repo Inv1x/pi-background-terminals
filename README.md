@@ -115,7 +115,7 @@ During an active run, completed output is proposed as a hidden structural messag
 
 An aborted/error boundary never forces another response; undelivered results remain pending until the next user-initiated run or an explicit status/kill observation. Session shutdown still discards pending results and stops all terminals.
 
-For long idle waits, you can optionally set global `cacheWarming: "idle"` in Pi settings. Default `"streaming"` warming stops after Pi settles, even when a background command continues. Idle warming makes additional paid model requests only for eligible caches, follows Pi's cost checks, and has a bounded safety horizon (30 minutes in Pi 1.4.0). This extension never enables or forces it.
+For long idle waits, Pi can warm eligible prompt caches for up to 30 minutes between runs with global `cacheWarming: "idle"`. This is the default since Pi 1.5.1; Pi 1.4.0 defaults to `"streaming"`, which stops warming after Pi settles even when a background command continues. Refresh requests incur usage and are subject to Pi's cost checks. This extension never enables or forces cache warming.
 
 ## Safety and limits
 

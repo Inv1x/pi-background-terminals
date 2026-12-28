@@ -5,6 +5,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import type { TerminalSnapshot } from "../src/domain.ts";
 import { buildMonitorReport } from "../src/monitor-prompt.ts";
 import { renderMonitorReportMessage } from "../src/monitor-renderer.ts";
+import { messageRenderOptions } from "./fixtures/message-render-options.ts";
 
 test("visible monitor renderer shows progress reason and failure identity safely at narrow widths", () => {
 	const snap: TerminalSnapshot = {
@@ -51,10 +52,11 @@ test("visible monitor renderer shows progress reason and failure identity safely
 				display: true,
 				timestamp: Date.now(),
 			},
-			{ expanded, outputPad: 0 },
+			messageRenderOptions(expanded, 0),
 			theme,
 		);
-		const lines = component!.render(20);
+		assert.ok(component);
+		const lines = component.render(20);
 		assert.ok(lines.every((l) => visibleWidth(l) <= 20));
 		const text = lines.join("\n");
 		assert.doesNotMatch(text, /\u001b/);
