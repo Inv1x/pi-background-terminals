@@ -233,16 +233,6 @@ function appendError(snapshot: MutableSnapshot, text: string) {
 	snapshot.errorText = next.slice(0, ERROR_TEXT_MAX_LENGTH);
 }
 
-function shellInvocation(command: string) {
-	if (process.platform === "win32") {
-		return {
-			shell: process.env.ComSpec ?? "cmd.exe",
-			args: ["/d", "/s", "/c", command],
-		};
-	}
-	return { shell: "/bin/sh", args: ["-c", command] };
-}
-
 /** Signal the process group on POSIX and the complete task tree on Windows. */
 function killTree(child: ChildProcess, signal: NodeJS.Signals) {
 	if (process.platform === "win32" && child.pid) {
@@ -732,10 +722,12 @@ export function createTerminalManager(
 			);
 		}
 
-		const { shell, args } = shellInvocation(options.command);
 		let child: ChildProcess;
 		try {
-			child = spawn(shell, args, {
+			// Let Node quote the full command for cmd.exe /s /c. Passing it as
+			// a regular argv entry escapes embedded quotes using the wrong rules.
+			child = spawn(options.command, {
+				shell: true,
 				cwd: options.cwd,
 				env: {
 					...backgroundProcessEnvironment(),

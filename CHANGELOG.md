@@ -6,6 +6,10 @@
 
 - 1436ec2: Add the `monitor` background task tool with visible periodic progress, bounded distinct failure accounting, fail-fast and continue-on-error policies, an overall deadline, and optional cooperative per-item timeout settings. Integrate monitor state with existing inspection, termination, retention, and lifecycle delivery; include a runnable abort-aware producer example.
 
+### Patch Changes
+
+- Preserve embedded quotes in Windows shell commands so background terminals and monitors receive the expected output.
+
 ## 0.3.0
 
 ### Minor Changes
